@@ -6,9 +6,10 @@
 #   # 若是 root（或已配置免密 sudo），可直接管道执行：
 #   curl -fsSL https://raw.githubusercontent.com/muxang/hybot-release/main/install.sh | bash
 #
-#   bash install.sh              # 安装/更新到最新 Release
-#   bash install.sh --rollback   # 回滚到上一个二进制(hybot.old)
-#   bash install.sh --no-start   # 只安装不启动(首次部署想先改 .env 时用)
+#   bash install.sh                              # 默认实例（兼容旧安装）
+#   bash install.sh --instance account-b --port 8789 # 新建/更新命名实例
+#   bash install.sh --instance account-b --rollback  # 回滚指定实例
+#   bash install.sh --instance account-b --no-start  # 只安装不启动
 #
 # 说明:
 # - 二进制为 musl 静态链接, 免依赖
@@ -18,19 +19,81 @@ set -euo pipefail
 
 REPO="muxang/hybot-release"
 ASSET="hybot-linux-x86_64"
-APP_DIR="${HYBOT_DIR:-$HOME/hybot}"
-SERVICE="hybot"
+INSTANCE="default"
+PORT_OVERRIDE=""
+DIR_OVERRIDE="${HYBOT_DIR:-}"
 NO_START=0
 ROLLBACK=0
-for a in "$@"; do
-  case "$a" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --no-start) NO_START=1 ;;
     --rollback) ROLLBACK=1 ;;
+    --instance)
+      [ "$#" -ge 2 ] || { echo "--instance 缺少实例名" >&2; exit 2; }
+      INSTANCE="$2"; shift ;;
+    --port)
+      [ "$#" -ge 2 ] || { echo "--port 缺少端口" >&2; exit 2; }
+      PORT_OVERRIDE="$2"; shift ;;
+    --dir)
+      [ "$#" -ge 2 ] || { echo "--dir 缺少目录" >&2; exit 2; }
+      DIR_OVERRIDE="$2"; shift ;;
+    -h|--help)
+      cat <<'EOF'
+用法: bash install.sh [--instance NAME] [--port PORT] [--dir PATH] [--no-start|--rollback]
+
+默认实例沿用 ~/hybot 和 hybot.service。命名实例默认安装到 ~/hybot-NAME，
+服务名为 hybot-NAME.service；首次安装命名实例必须通过 --port 指定独立面板端口。
+EOF
+      exit 0 ;;
+    *) echo "未知参数: $1（用 --help 查看用法）" >&2; exit 2 ;;
   esac
+  shift
 done
+
+[[ "$INSTANCE" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] || {
+  echo "实例名只能包含字母、数字、下划线、短横线，长度 1-32" >&2; exit 2;
+}
+if [ "$INSTANCE" = "default" ]; then
+  SERVICE="hybot"
+  APP_DIR="${DIR_OVERRIDE:-$HOME/hybot}"
+else
+  SERVICE="hybot-$INSTANCE"
+  APP_DIR="${DIR_OVERRIDE:-$HOME/hybot-$INSTANCE}"
+fi
+if [ -n "$PORT_OVERRIDE" ]; then
+  [[ "$PORT_OVERRIDE" =~ ^[0-9]+$ ]] && [ "$PORT_OVERRIDE" -ge 1 ] && [ "$PORT_OVERRIDE" -le 65535 ] || {
+    echo "端口必须是 1-65535 的整数" >&2; exit 2;
+  }
+fi
 
 say() { echo -e "\033[1;32m[hybot-install]\033[0m $*"; }
 die() { echo -e "\033[1;31m[hybot-install] 错误:\033[0m $*" >&2; exit 1; }
+
+# 在请求 sudo 和访问网络前完成实例校验，输错参数不会产生任何系统变更。
+IS_NEW=0
+[ -f "$APP_DIR/.env" ] || IS_NEW=1
+if [ "$IS_NEW" = "1" ] && [ "$INSTANCE" != "default" ] && [ -z "$PORT_OVERRIDE" ]; then
+  die "首次安装命名实例必须指定独立端口，例如：--instance $INSTANCE --port 8789"
+fi
+if [ "$IS_NEW" = "1" ] && [ -n "$PORT_OVERRIDE" ]; then
+  for ENV_FILE in "$HOME"/hybot*/.env; do
+    [ -f "$ENV_FILE" ] || continue
+    EXISTING_PORT=$(sed -n 's/^DASH_PORT=\([0-9][0-9]*\).*/\1/p' "$ENV_FILE" | head -1)
+    [ "$EXISTING_PORT" != "$PORT_OVERRIDE" ] || \
+      die "端口 $PORT_OVERRIDE 已被 $ENV_FILE 配置使用，请为新实例选择其他端口"
+  done
+  if command -v ss >/dev/null 2>&1 && ss -H -ltn "sport = :$PORT_OVERRIDE" 2>/dev/null | grep -q .; then
+    die "端口 $PORT_OVERRIDE 当前已被系统中的其他进程监听，请选择其他端口"
+  fi
+fi
+if [ "$IS_NEW" = "0" ] && [ -n "$PORT_OVERRIDE" ]; then
+  die "已有实例不能用安装脚本改端口；请在该实例面板的设置中修改，避免 DB 配置覆盖 .env"
+fi
+if [ "$IS_NEW" = "0" ] && [ "$INSTANCE" != "default" ]; then
+  RECORDED_INSTANCE=$(sed -n 's/^HYBOT_INSTANCE=//p' "$APP_DIR/.env" | head -1 | tr -d '\r')
+  [ "$RECORDED_INSTANCE" = "$INSTANCE" ] || \
+    die "$APP_DIR 已存在但不属于实例 $INSTANCE；请换实例名或明确使用另一个 --dir"
+fi
 
 # 获取公网 IP：云 metadata（最可靠）→ 外部回显服务 → 回退内网 IP
 pub_ip() {
@@ -139,10 +202,11 @@ if [ ! -f "$APP_DIR/.env" ]; then
   ( umask 077   # .env 从创建起就 600，杜绝 world-readable 窗口
     cat > "$APP_DIR/.env" <<EOF
 # hybot 环境变量(全部参数也可在面板"设置"页配置, 面板配置优先级更高)
+HYBOT_INSTANCE=$INSTANCE
 USE_TESTNET=false
 START_PAUSED=true
 DASH_HOST=0.0.0.0
-DASH_PORT=8788
+DASH_PORT=${PORT_OVERRIDE:-8788}
 DASH_PASS=
 # BINANCE_API_KEY=
 # BINANCE_API_SECRET=
@@ -168,7 +232,7 @@ fi
 # ---------- systemd 服务 ----------
 $SUDO tee /etc/systemd/system/$SERVICE.service >/dev/null <<EOF
 [Unit]
-Description=hybot binance futures bot
+Description=hybot binance futures bot ($INSTANCE)
 After=network-online.target
 Wants=network-online.target
 
@@ -209,7 +273,8 @@ fi
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable "$SERVICE" >/dev/null
 
-PORT=$(grep -oP '^DASH_PORT=\K\d+' "$APP_DIR/.env" 2>/dev/null || echo 8788)
+PORT=$(sed -n 's/^DASH_PORT=\([0-9][0-9]*\).*/\1/p' "$APP_DIR/.env" 2>/dev/null | head -1)
+PORT=${PORT:-8788}
 if [ "$NO_START" = "1" ]; then
   say "安装完成(未启动)。启动: sudo systemctl start $SERVICE"
 else
@@ -223,6 +288,9 @@ fi
 IP=$(pub_ip)
 echo
 echo -e "\033[1;36m========== hybot 安装完成 ($TAG) ==========\033[0m"
+echo -e "  实例名称:  \033[1;32m$INSTANCE\033[0m"
+echo -e "  安装目录:  $APP_DIR"
+echo -e "  系统服务:  $SERVICE.service"
 echo -e "  面板地址:  \033[1;32mhttp://$IP:$PORT\033[0m"
 echo -e "  管理密码:  \033[1;33m$CURPASS\033[0m   （写操作/登录用，可在面板设置页改）"
 echo -e "  日志查看:  journalctl -u $SERVICE -f   或   tail -f $APP_DIR/logs/bot.log"
